@@ -27,6 +27,8 @@
 #define ARM_MAX_RATE_DPS  60.0f
 #define ARM_SAFE_ANGLE     0.0f
 
+#define FLAG_SAFETY_TRIP  (1U << 0)
+
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
 #define NUM_WAYPOINTS (sizeof(k_waypoints_deg) / sizeof(k_waypoints_deg[0]))
@@ -34,7 +36,7 @@ static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 /* Shared hardware handles */
 static TIM_HandleTypeDef s_htim2 = { .Instance = TIM2 };
 static Servo_t           s_arm;
-static volatile bool     s_safety_active = false;
+static osThreadId_t      s_motion_tid = NULL;
 
 typedef struct {
     bool     stable;
@@ -90,10 +92,13 @@ static void MotionTask(void* arg) {
             Profiler_SetTarget(&prof, k_waypoints_deg[step]);
         }
 
-        float cmd_deg = Profiler_Update(&prof, dt);
-        if (!s_safety_active) {
-            Servo_SetAngle(&s_arm, cmd_deg);
+        if (osThreadFlagsWait(FLAG_SAFETY_TRIP, osFlagsWaitAny, 0U) == FLAG_SAFETY_TRIP) {
+            step = 0U;
+            Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
         }
+
+        float cmd_deg = Profiler_Update(&prof, dt);
+        Servo_SetAngle(&s_arm, cmd_deg);
 
         next_tick += MOTION_PERIOD_MS;
         (void)osDelayUntil(next_tick);
@@ -115,12 +120,10 @@ static void SafetyTask(void* arg) {
         (void)Debounce_Update(&limit_btn, raw_limit, now);
 
         if (limit_btn.stable) {
-            s_safety_active = true;
             GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
-            Servo_SetAngle(&s_arm, ARM_SAFE_ANGLE);
+            (void)osThreadFlagsSet(s_motion_tid, FLAG_SAFETY_TRIP);
         } else {
             GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
-            s_safety_active = false;
         }
 
         next_tick += SAFETY_PERIOD_MS;
@@ -145,6 +148,6 @@ void App_Init(void) {
     GPIOExt_ClearPin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
 
-    (void)osThreadNew(MotionTask, NULL, &s_motion_attr);
+    s_motion_tid = osThreadNew(MotionTask, NULL, &s_motion_attr);
     (void)osThreadNew(SafetyTask, NULL, &s_safety_attr);
 }

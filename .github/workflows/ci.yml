@@ -71,4 +71,7 @@ jobs:
             --viewer none \
             --max-sim-s 1.0
 
-          kill -0 "$SIM_PID"
+         kill -0 "$SIM_PID"
+
+      - name: Task 1 safety ownership check
+        run: python3 Tools/sim/check_task1.py --spawn
