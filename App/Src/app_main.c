@@ -27,8 +27,6 @@
 #define ARM_MAX_RATE_DPS  60.0f
 #define ARM_SAFE_ANGLE     0.0f
 
-#define FLAG_SAFETY_TRIP  (1U << 0)
-
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
 #define NUM_WAYPOINTS (sizeof(k_waypoints_deg) / sizeof(k_waypoints_deg[0]))
@@ -36,7 +34,9 @@ static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 /* Shared hardware handles */
 static TIM_HandleTypeDef s_htim2 = { .Instance = TIM2 };
 static Servo_t           s_arm;
-static osThreadId_t      s_motion_tid = NULL;
+static osThreadId_t      s_motion_thread = NULL;   /* set once in App_Init */
+
+#define FLAG_SAFETY_TRIP  0x0001U              /* SafetyTask -> MotionTask */
 
 typedef struct {
     bool     stable;
@@ -92,13 +92,15 @@ static void MotionTask(void* arg) {
             Profiler_SetTarget(&prof, k_waypoints_deg[step]);
         }
 
-        if (osThreadFlagsWait(FLAG_SAFETY_TRIP, osFlagsWaitAny, 0U) == FLAG_SAFETY_TRIP) {
+        /* Safety trip: retract through the profiler so its state stays truthful */
+        uint32_t flags = osThreadFlagsWait(FLAG_SAFETY_TRIP, osFlagsWaitAny, 0U);
+        if (((flags & osFlagsError) == 0U) && ((flags & FLAG_SAFETY_TRIP) != 0U)) {
             step = 0U;
             Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
         }
 
         float cmd_deg = Profiler_Update(&prof, dt);
-        Servo_SetAngle(&s_arm, cmd_deg);
+        Servo_SetAngle(&s_arm, cmd_deg);   /* MotionTask is the sole servo owner */
 
         next_tick += MOTION_PERIOD_MS;
         (void)osDelayUntil(next_tick);
@@ -121,7 +123,7 @@ static void SafetyTask(void* arg) {
 
         if (limit_btn.stable) {
             GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
-            (void)osThreadFlagsSet(s_motion_tid, FLAG_SAFETY_TRIP);
+            (void)osThreadFlagsSet(s_motion_thread, FLAG_SAFETY_TRIP);
         } else {
             GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
         }
@@ -148,6 +150,6 @@ void App_Init(void) {
     GPIOExt_ClearPin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
 
-    s_motion_tid = osThreadNew(MotionTask, NULL, &s_motion_attr);
+    s_motion_thread = osThreadNew(MotionTask, NULL, &s_motion_attr);
     (void)osThreadNew(SafetyTask, NULL, &s_safety_attr);
 }
