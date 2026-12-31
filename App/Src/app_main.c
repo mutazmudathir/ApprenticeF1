@@ -40,6 +40,9 @@
 #define OVERSPEED_CLEAR_DEG_S   20.0f
 #define OVERSPEED_CLEAR_MS     200U    /* must stay slow this long to clear */
 
+/* Frozen encoder guard: commanded travel allowed without a single encoder tick */
+#define STALE_TRAVEL_DEG         6.0f
+
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
 #define NUM_WAYPOINTS (sizeof(k_waypoints_deg) / sizeof(k_waypoints_deg[0]))
@@ -83,6 +86,7 @@ static bool Debounce_Update(Debounce_t* db, bool raw, uint32_t now_ms) {
 typedef enum {
     GUARD_OK,
     GUARD_OVERSPEED,   /* arm moved faster than any commanded move */
+    GUARD_STALE,       /* arm was commanded to move but the encoder did not change */
 } Guard_t;
 
 /* True if any of the given flags was set since the last call. Never blocks. */
@@ -111,7 +115,10 @@ static void MotionTask(void* arg) {
     Ema_t vel_filter;
     (void)Ema_Init(&vel_filter, VEL_EMA_ALPHA);
 
-    Guard_t guard = GUARD_OK;
+    Guard_t guard            = GUARD_OK;
+    int32_t last_ticks       = 0;
+    float   last_cmd_deg     = ARM_SAFE_ANGLE;
+    float   blind_travel_deg = 0.0f;   /* commanded travel since the last encoder change */
 
     uint32_t   next_tick  = osKernelGetTickCount();
     uint32_t   last_tick  = next_tick;
@@ -137,11 +144,21 @@ static void MotionTask(void* arg) {
             Telemetry_Send(now, s_encoder.angle_deg, s_encoder.omega_deg_s, vel_filter.value);
         }
 
+        /* Counting commanded travel, not time, means a parked arm never trips */
+        blind_travel_deg += fabsf(prof.current - last_cmd_deg);
+        last_cmd_deg      = prof.current;
+        if (s_encoder.total_ticks != last_ticks) {
+            last_ticks       = s_encoder.total_ticks;
+            blind_travel_deg = 0.0f;
+        }
+
         float speed_deg_s = fabsf(vel_filter.value);
         if (speed_deg_s > OVERSPEED_CLEAR_DEG_S) {
             last_fast = now;
         }
-        if (speed_deg_s > OVERSPEED_TRIP_DEG_S) {
+        if (blind_travel_deg > STALE_TRAVEL_DEG) {
+            guard = GUARD_STALE;
+        } else if (speed_deg_s > OVERSPEED_TRIP_DEG_S && guard != GUARD_STALE) {
             guard = GUARD_OVERSPEED;
         } else if (guard == GUARD_OVERSPEED && prof.current == ARM_SAFE_ANGLE &&
                    (now - last_fast) >= OVERSPEED_CLEAR_MS) {
@@ -150,6 +167,12 @@ static void MotionTask(void* arg) {
 
         bool raw_cycle = (GPIOExt_ReadPin(BTN_CYCLE_PORT, BTN_CYCLE_PIN) != 0U);
         bool tapped    = Debounce_Update(&cycle_btn, raw_cycle, now);
+        /* A stale fault stays on until the operator taps again with the arm at 0 deg.
+           If the encoder is still frozen, that move trips it again. */
+        if (tapped && guard == GUARD_STALE && prof.current == ARM_SAFE_ANGLE) {
+            guard            = GUARD_OK;
+            blind_travel_deg = 0.0f;
+        }
         if (tapped && guard == GUARD_OK) {
             step = (uint8_t)((step + 1U) % NUM_WAYPOINTS);
             Profiler_SetTarget(&prof, k_waypoints_deg[step]);
