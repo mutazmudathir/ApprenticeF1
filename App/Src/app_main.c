@@ -1,7 +1,11 @@
 #include "app_main.h"
+#include "ema.h"
+#include "encoder.h"
 #include "gpio_ext.h"
 #include "profiler.h"
 #include "servo.h"
+#include "telemetry.h"
+#include "uart_tx.h"
 #include "stm32f1xx_hal.h"
 #include "cmsis_os2.h"
 
@@ -27,14 +31,20 @@
 #define ARM_MAX_RATE_DPS  60.0f
 #define ARM_SAFE_ANGLE     0.0f
 
+/* Velocity filter: at 100 Hz this is a time constant of about 0.1 s */
+#define VEL_EMA_ALPHA      0.1f
+
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
 #define NUM_WAYPOINTS (sizeof(k_waypoints_deg) / sizeof(k_waypoints_deg[0]))
 
 /* Shared hardware handles */
-static TIM_HandleTypeDef s_htim2 = { .Instance = TIM2 };
-static Servo_t           s_arm;
-static osThreadId_t      s_motion_thread = NULL;   /* set once in App_Init */
+static TIM_HandleTypeDef  s_htim2  = { .Instance = TIM2 };
+static TIM_HandleTypeDef  s_htim3  = { .Instance = TIM3 };     /* arm encoder */
+static UART_HandleTypeDef s_huart1 = { .Instance = USART1 };   /* telemetry */
+static Servo_t            s_arm;
+static Encoder_t          s_encoder;               /* used by MotionTask only */
+static osThreadId_t       s_motion_thread = NULL;  /* set once in App_Init */
 
 #define FLAG_SAFETY_TRIP  0x0001U              /* SafetyTask -> MotionTask */
 
@@ -62,11 +72,25 @@ static bool Debounce_Update(Debounce_t* db, bool raw, uint32_t now_ms) {
     return (!prev_stable && db->stable);
 }
 
+/* Channel order must match: --fields angle,raw_vel,ema_vel */
+static void Telemetry_Send(uint32_t now_ms, float angle_deg, float raw_deg_s, float ema_deg_s) {
+    const float channels[] = { angle_deg, raw_deg_s, ema_deg_s };
+    uint8_t     frame[TELEMETRY_FRAME_SIZE(3)];
+
+    size_t len = Telemetry_PackFrame(frame, sizeof(frame), now_ms, channels, 3U);
+    if (len > 0U) {
+        UART_SendBytes(&s_huart1, frame, (uint16_t)len);
+    }
+}
+
 static void MotionTask(void* arg) {
     (void)arg;
 
     Profiler_t prof;
     Profiler_Init(&prof, ARM_SAFE_ANGLE, ARM_MAX_RATE_DPS);
+
+    Ema_t vel_filter;
+    (void)Ema_Init(&vel_filter, VEL_EMA_ALPHA);
 
     uint32_t   next_tick  = osKernelGetTickCount();
     uint32_t   last_tick  = next_tick;
@@ -84,6 +108,11 @@ static void MotionTask(void* arg) {
         if ((now - last_blink) >= BLINK_HALF_MS) {
             last_blink = now;
             GPIOExt_TogglePin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
+        }
+
+        if (Encoder_Update(&s_encoder, dt)) {
+            (void)Ema_Update(&vel_filter, s_encoder.omega_deg_s);
+            Telemetry_Send(now, s_encoder.angle_deg, s_encoder.omega_deg_s, vel_filter.value);
         }
 
         bool raw_cycle = (GPIOExt_ReadPin(BTN_CYCLE_PORT, BTN_CYCLE_PIN) != 0U);
@@ -147,6 +176,7 @@ static const osThreadAttr_t s_safety_attr = {
 
 void App_Init(void) {
     Servo_Init(&s_arm, &s_htim2, TIM_CHANNEL_1);
+    (void)Encoder_Init(&s_encoder, &s_htim3);
     GPIOExt_ClearPin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
 

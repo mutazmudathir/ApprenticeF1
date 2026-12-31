@@ -111,7 +111,8 @@ add_executable(sim_app
     ${SIM_PLANT_SRC}
 )
 target_include_directories(sim_app PRIVATE Sim Sim/Mocks Sim/Stubs App/Inc)
-target_link_libraries(sim_app PRIVATE app sim_stubs sim_proto sim_mocks freertos_posix pthread m)
+# app_encoder is listed before sim_stubs because the stubs provide QEI_*
+target_link_libraries(sim_app PRIVATE app app_encoder sim_stubs sim_proto sim_mocks freertos_posix pthread m)
 target_compile_options(sim_app PRIVATE -Wall -Wextra -g -O0)
 
 # Host unit tests (ASan + UBSan enabled by default)
@@ -154,3 +155,12 @@ if(ENABLE_SANITIZERS)
     target_link_options(test_encoder PRIVATE -fsanitize=address,undefined)
 endif()
 add_test(NAME test_encoder COMMAND test_encoder)
+
+add_executable(test_ema tests/test_ema.c)
+target_link_libraries(test_ema PRIVATE app_ema m)
+target_compile_options(test_ema PRIVATE -Wall -Wextra -Wshadow -g -O0)
+if(ENABLE_SANITIZERS)
+    target_compile_options(test_ema PRIVATE -fsanitize=address,undefined)
+    target_link_options(test_ema PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME test_ema COMMAND test_ema)
