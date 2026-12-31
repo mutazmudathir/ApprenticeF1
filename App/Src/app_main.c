@@ -9,6 +9,7 @@
 #include "stm32f1xx_hal.h"
 #include "cmsis_os2.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -34,6 +35,11 @@
 /* Velocity filter: at 100 Hz this is a time constant of about 0.1 s */
 #define VEL_EMA_ALPHA      0.1f
 
+/* Overspeed guard: normal moves peak near 66 deg/s, a 30 deg shove near 300 */
+#define OVERSPEED_TRIP_DEG_S   100.0f
+#define OVERSPEED_CLEAR_DEG_S   20.0f
+#define OVERSPEED_CLEAR_MS     200U    /* must stay slow this long to clear */
+
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
 #define NUM_WAYPOINTS (sizeof(k_waypoints_deg) / sizeof(k_waypoints_deg[0]))
@@ -45,8 +51,10 @@ static UART_HandleTypeDef s_huart1 = { .Instance = USART1 };   /* telemetry */
 static Servo_t            s_arm;
 static Encoder_t          s_encoder;               /* used by MotionTask only */
 static osThreadId_t       s_motion_thread = NULL;  /* set once in App_Init */
+static osThreadId_t       s_safety_thread = NULL;  /* set once in App_Init */
 
 #define FLAG_SAFETY_TRIP  0x0001U              /* SafetyTask -> MotionTask */
+#define FLAG_GUARD_ACTIVE 0x0001U              /* MotionTask -> SafetyTask, sent every tick while active */
 
 typedef struct {
     bool     stable;
@@ -72,6 +80,17 @@ static bool Debounce_Update(Debounce_t* db, bool raw, uint32_t now_ms) {
     return (!prev_stable && db->stable);
 }
 
+typedef enum {
+    GUARD_OK,
+    GUARD_OVERSPEED,   /* arm moved faster than any commanded move */
+} Guard_t;
+
+/* True if any of the given flags was set since the last call. Never blocks. */
+static bool Flag_Take(uint32_t flag) {
+    uint32_t flags = osThreadFlagsWait(flag, osFlagsWaitAny, 0U);
+    return ((flags & osFlagsError) == 0U) && ((flags & flag) != 0U);
+}
+
 /* Channel order must match: --fields angle,raw_vel,ema_vel */
 static void Telemetry_Send(uint32_t now_ms, float angle_deg, float raw_deg_s, float ema_deg_s) {
     const float channels[] = { angle_deg, raw_deg_s, ema_deg_s };
@@ -92,9 +111,12 @@ static void MotionTask(void* arg) {
     Ema_t vel_filter;
     (void)Ema_Init(&vel_filter, VEL_EMA_ALPHA);
 
+    Guard_t guard = GUARD_OK;
+
     uint32_t   next_tick  = osKernelGetTickCount();
     uint32_t   last_tick  = next_tick;
     uint32_t   last_blink = next_tick;
+    uint32_t   last_fast  = next_tick;   /* last tick the arm was not slow */
     uint8_t    step       = 0U;
     Debounce_t cycle_btn;
 
@@ -115,17 +137,33 @@ static void MotionTask(void* arg) {
             Telemetry_Send(now, s_encoder.angle_deg, s_encoder.omega_deg_s, vel_filter.value);
         }
 
+        float speed_deg_s = fabsf(vel_filter.value);
+        if (speed_deg_s > OVERSPEED_CLEAR_DEG_S) {
+            last_fast = now;
+        }
+        if (speed_deg_s > OVERSPEED_TRIP_DEG_S) {
+            guard = GUARD_OVERSPEED;
+        } else if (guard == GUARD_OVERSPEED && prof.current == ARM_SAFE_ANGLE &&
+                   (now - last_fast) >= OVERSPEED_CLEAR_MS) {
+            guard = GUARD_OK;
+        }
+
         bool raw_cycle = (GPIOExt_ReadPin(BTN_CYCLE_PORT, BTN_CYCLE_PIN) != 0U);
-        if (Debounce_Update(&cycle_btn, raw_cycle, now)) {
+        bool tapped    = Debounce_Update(&cycle_btn, raw_cycle, now);
+        if (tapped && guard == GUARD_OK) {
             step = (uint8_t)((step + 1U) % NUM_WAYPOINTS);
             Profiler_SetTarget(&prof, k_waypoints_deg[step]);
         }
 
         /* Safety trip: retract through the profiler so its state stays truthful */
-        uint32_t flags = osThreadFlagsWait(FLAG_SAFETY_TRIP, osFlagsWaitAny, 0U);
-        if (((flags & osFlagsError) == 0U) && ((flags & FLAG_SAFETY_TRIP) != 0U)) {
+        bool limit_trip = Flag_Take(FLAG_SAFETY_TRIP);
+        if (limit_trip || guard != GUARD_OK) {
             step = 0U;
             Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
+        }
+
+        if (guard != GUARD_OK) {
+            (void)osThreadFlagsSet(s_safety_thread, FLAG_GUARD_ACTIVE);   /* led_1 on */
         }
 
         float cmd_deg = Profiler_Update(&prof, dt);
@@ -150,9 +188,13 @@ static void SafetyTask(void* arg) {
 
         (void)Debounce_Update(&limit_btn, raw_limit, now);
 
+        bool guard_active = Flag_Take(FLAG_GUARD_ACTIVE);
+
         if (limit_btn.stable) {
-            GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
             (void)osThreadFlagsSet(s_motion_thread, FLAG_SAFETY_TRIP);
+        }
+        if (limit_btn.stable || guard_active) {
+            GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
         } else {
             GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
         }
@@ -181,5 +223,5 @@ void App_Init(void) {
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
 
     s_motion_thread = osThreadNew(MotionTask, NULL, &s_motion_attr);
-    (void)osThreadNew(SafetyTask, NULL, &s_safety_attr);
+    s_safety_thread = osThreadNew(SafetyTask, NULL, &s_safety_attr);
 }
