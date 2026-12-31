@@ -123,7 +123,7 @@ static void MotionTask(void* arg) {
     uint32_t   next_tick  = osKernelGetTickCount();
     uint32_t   last_tick  = next_tick;
     uint32_t   last_blink = next_tick;
-    uint32_t   last_fast  = next_tick;   /* last tick the arm was not slow */
+    uint32_t   last_fast_ms = next_tick;   /* last tick the arm was not slow */
     uint8_t    step       = 0U;
     Debounce_t cycle_btn;
 
@@ -154,14 +154,14 @@ static void MotionTask(void* arg) {
 
         float speed_deg_s = fabsf(vel_filter.value);
         if (speed_deg_s > OVERSPEED_CLEAR_DEG_S) {
-            last_fast = now;
+            last_fast_ms = now;
         }
         if (blind_travel_deg > STALE_TRAVEL_DEG) {
             guard = GUARD_STALE;
         } else if (speed_deg_s > OVERSPEED_TRIP_DEG_S && guard != GUARD_STALE) {
             guard = GUARD_OVERSPEED;
         } else if (guard == GUARD_OVERSPEED && prof.current == ARM_SAFE_ANGLE &&
-                   (now - last_fast) >= OVERSPEED_CLEAR_MS) {
+                   (now - last_fast_ms) >= OVERSPEED_CLEAR_MS) {
             guard = GUARD_OK;
         }
 
