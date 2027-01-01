@@ -35,3 +35,7 @@ Drivers/CMSIS/SVD
 
 # language settings
 .settings/language.settings.xml
+# CMake and CTest output
+Testing/
+CMakeCache.txt
+CMakeFiles/
