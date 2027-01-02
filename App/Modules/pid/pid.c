@@ -32,7 +32,7 @@ bool PID_Update(const PID_Config_t* cfg, PID_State_t* state, float setpoint,
 
     float error = setpoint - measured;
 
-        float p      = cfg->kp * error;
+    float p      = cfg->kp * error;
     float d      = -cfg->kd * measured_rate;
     float i_next = state->i + cfg->ki * error * dt_s;
 
