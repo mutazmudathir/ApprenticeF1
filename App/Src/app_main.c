@@ -1,10 +1,13 @@
 #include "app_main.h"
+#include "cmd_parser.h"
 #include "ema.h"
 #include "encoder.h"
 #include "gpio_ext.h"
+#include "motor.h"
+#include "pid.h"
 #include "profiler.h"
-#include "servo.h"
 #include "telemetry.h"
+#include "uart_rx.h"
 #include "uart_tx.h"
 #include "stm32f1xx_hal.h"
 #include "cmsis_os2.h"
@@ -29,35 +32,46 @@
 #define BLINK_HALF_MS    250U          /*   2 Hz */
 #define DEBOUNCE_MS       20U
 
-#define ARM_MAX_RATE_DPS  60.0f
-#define ARM_SAFE_ANGLE     0.0f
+#define ARM_SAFE_ANGLE_DEG   0.0f      /* upright, where gravity does not turn the arm */
+#define ARM_RATE_DEG_S      60.0f      /* default speed limit, also used to retract */
 
-/* Velocity filter: at 100 Hz this is a time constant of about 0.1 s */
-#define VEL_EMA_ALPHA      0.1f
+/* Tuned gains, in motor effort [-1, +1] per deg, deg*s and deg/s.
+   Change them while running with: kp <val>, ki <val>, kd <val> */
+#define PID_KP             0.1f
+#define PID_KI             0.2f
+#define PID_KD             0.012f
 
-/* Overspeed guard: normal moves peak near 66 deg/s, a 30 deg shove near 300 */
-#define OVERSPEED_TRIP_DEG_S   100.0f
-#define OVERSPEED_CLEAR_DEG_S   20.0f
-#define OVERSPEED_CLEAR_MS     200U    /* must stay slow this long to clear */
+/* Speed filter for the d term: at 100 Hz this is a time constant of about 0.03 s */
+#define VEL_EMA_ALPHA      0.3f
 
-/* Frozen encoder guard: commanded travel allowed without a single encoder tick */
-#define STALE_TRAVEL_DEG         6.0f
+/* Holding the arm needs at most 0.47 effort. More than this without any encoder
+   movement means the arm is stuck or the encoder is dead. */
+#define STUCK_EFFORT       0.7f
+#define STUCK_MS         300U
 
-static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
+/* Retracting from the limit switch takes about 1.5 s. If it takes much longer,
+   the gains cannot hold the arm. */
+#define RETRACT_MAX_MS  4000U
+#define RETRACT_DONE_DEG   5.0f
+
+static const float k_waypoints_deg[] = { 0.0f, 45.0f, -45.0f };
 
 #define NUM_WAYPOINTS (sizeof(k_waypoints_deg) / sizeof(k_waypoints_deg[0]))
 
 /* Shared hardware handles */
 static TIM_HandleTypeDef  s_htim2  = { .Instance = TIM2 };
 static TIM_HandleTypeDef  s_htim3  = { .Instance = TIM3 };     /* arm encoder */
-static UART_HandleTypeDef s_huart1 = { .Instance = USART1 };   /* telemetry */
-static Servo_t            s_arm;
+static UART_HandleTypeDef s_huart1 = { .Instance = USART1 };   /* TX: MotionTask, RX: CommTask */
+static Motor_t            s_motor;                 /* used by MotionTask only */
 static Encoder_t          s_encoder;               /* used by MotionTask only */
+static osMessageQueueId_t s_cmd_queue     = NULL;  /* CMD_t, CommTask -> MotionTask */
 static osThreadId_t       s_motion_thread = NULL;  /* set once in App_Init */
 static osThreadId_t       s_safety_thread = NULL;  /* set once in App_Init */
 
 #define FLAG_SAFETY_TRIP  0x0001U              /* SafetyTask -> MotionTask */
-#define FLAG_GUARD_ACTIVE 0x0001U              /* MotionTask -> SafetyTask, sent every tick while active */
+#define FLAG_FAULT_ACTIVE 0x0001U              /* MotionTask -> SafetyTask, sent every tick while active */
+
+#define CMD_QUEUE_LEN     8U
 
 typedef struct {
     bool     stable;
@@ -84,10 +98,10 @@ static bool Debounce_Update(Debounce_t* db, bool raw, uint32_t now_ms) {
 }
 
 typedef enum {
-    GUARD_OK,
-    GUARD_OVERSPEED,   /* arm moved faster than any commanded move */
-    GUARD_STALE,       /* arm was commanded to move but the encoder did not change */
-} Guard_t;
+    MODE_RUN,       /* follow the target */
+    MODE_RETRACT,   /* limit was hit: move slowly to the safe angle, ignore targets */
+    MODE_MOTOR_OFF  /* stuck or cannot retract: no effort until a new target or a tap */
+} Mode_t;
 
 /* True if any of the given flags was set since the last call. Never blocks. */
 static bool Flag_Take(uint32_t flag) {
@@ -95,14 +109,40 @@ static bool Flag_Take(uint32_t flag) {
     return ((flags & osFlagsError) == 0U) && ((flags & flag) != 0U);
 }
 
-/* Channel order must match: --fields angle,raw_vel,ema_vel */
-static void Telemetry_Send(uint32_t now_ms, float angle_deg, float raw_deg_s, float ema_deg_s) {
-    const float channels[] = { angle_deg, raw_deg_s, ema_deg_s };
-    uint8_t     frame[TELEMETRY_FRAME_SIZE(3)];
+/* Channel order must match: --fields target,angle,effort,p,i,d */
+static void Telemetry_Send(uint32_t now_ms, float target_deg, float angle_deg, const PID_State_t* pid) {
+    const float channels[] = { target_deg, angle_deg, pid->output, pid->p, pid->i, pid->d };
+    uint8_t     frame[TELEMETRY_FRAME_SIZE(6)];
 
-    size_t len = Telemetry_PackFrame(frame, sizeof(frame), now_ms, channels, 3U);
+    size_t len = Telemetry_PackFrame(frame, sizeof(frame), now_ms, channels, 6U);
     if (len > 0U) {
         UART_SendBytes(&s_huart1, frame, (uint16_t)len);
+    }
+}
+
+/* rate_deg_s = 0 means a raw step */
+static void Apply_Rate(Profiler_t* prof, float rate_deg_s) {
+    prof->max_rate = rate_deg_s;
+    Profiler_SetMode(prof, rate_deg_s > 0.0f);
+}
+
+/* Receives tuning commands. It only passes them on: MotionTask applies them. */
+static void CommTask(void* arg) {
+    (void)arg;
+
+    CMD_Parser_t parser;
+    CMD_t        cmd;
+    uint8_t      rx[16];
+    CMD_Reset(&parser);
+
+    for (;;) {
+        uint16_t count = UART_ReceiveBytes(&s_huart1, rx, sizeof(rx), osWaitForever);
+        for (uint16_t k = 0U; k < count; ++k) {
+            /* Invalid lines are dropped here and change nothing */
+            if (CMD_PushByte(&parser, rx[k], &cmd) == CMD_RESULT_OK) {
+                (void)osMessageQueuePut(s_cmd_queue, &cmd, 0U, osWaitForever);
+            }
+        }
     }
 }
 
@@ -110,21 +150,26 @@ static void MotionTask(void* arg) {
     (void)arg;
 
     Profiler_t prof;
-    Profiler_Init(&prof, ARM_SAFE_ANGLE, ARM_MAX_RATE_DPS);
+    Profiler_Init(&prof, ARM_SAFE_ANGLE_DEG, ARM_RATE_DEG_S);
 
     Ema_t vel_filter;
     (void)Ema_Init(&vel_filter, VEL_EMA_ALPHA);
 
-    Guard_t guard            = GUARD_OK;
-    int32_t last_ticks       = 0;
-    float   last_cmd_deg     = ARM_SAFE_ANGLE;
-    float   blind_travel_deg = 0.0f;   /* commanded travel since the last encoder change */
+    PID_Config_t gains = { .kp = PID_KP, .ki = PID_KI, .kd = PID_KD, .out_min = -1.0f, .out_max = 1.0f };
+    PID_State_t  pid;
+    PID_Reset(&pid);
 
-    uint32_t   next_tick  = osKernelGetTickCount();
-    uint32_t   last_tick  = next_tick;
-    uint32_t   last_blink = next_tick;
-    uint32_t   last_fast_ms = next_tick;   /* last tick the arm was not slow */
-    uint8_t    step       = 0U;
+    Mode_t   mode       = MODE_RUN;
+    float    target_deg = ARM_SAFE_ANGLE_DEG;
+    float    rate_deg_s = ARM_RATE_DEG_S;
+    int32_t  last_ticks = 0;
+
+    uint32_t   next_tick     = osKernelGetTickCount();
+    uint32_t   last_tick     = next_tick;
+    uint32_t   last_blink    = next_tick;
+    uint32_t   last_free_ms  = next_tick;   /* last tick the arm was not stuck */
+    uint32_t   retract_start = next_tick;
+    uint8_t    step          = 0U;
     Debounce_t cycle_btn;
 
     Debounce_Init(&cycle_btn, false, next_tick);
@@ -139,58 +184,72 @@ static void MotionTask(void* arg) {
             GPIOExt_TogglePin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
         }
 
+        /* 1. Measure */
         if (Encoder_Update(&s_encoder, dt)) {
             (void)Ema_Update(&vel_filter, s_encoder.omega_deg_s);
-            Telemetry_Send(now, s_encoder.angle_deg, s_encoder.omega_deg_s, vel_filter.value);
         }
 
-        /* Counting commanded travel, not time, means a parked arm never trips */
-        blind_travel_deg += fabsf(prof.current - last_cmd_deg);
-        last_cmd_deg      = prof.current;
-        if (s_encoder.total_ticks != last_ticks) {
-            last_ticks       = s_encoder.total_ticks;
-            blind_travel_deg = 0.0f;
+        /* 2. New commands. Gains apply in every mode, targets only when it is safe. */
+        bool  new_target = false;
+        CMD_t cmd;
+        while (osMessageQueueGet(s_cmd_queue, &cmd, NULL, 0U) == osOK) {
+            switch (cmd.type) {
+                case CMD_KP:     gains.kp   = cmd.value; break;
+                case CMD_KI:     gains.ki   = cmd.value; break;
+                case CMD_KD:     gains.kd   = cmd.value; break;
+                case CMD_RATE:   rate_deg_s = cmd.value; break;
+                case CMD_TARGET: target_deg = cmd.value; new_target = true; break;
+            }
         }
-
-        float speed_deg_s = fabsf(vel_filter.value);
-        if (speed_deg_s > OVERSPEED_CLEAR_DEG_S) {
-            last_fast_ms = now;
-        }
-        if (blind_travel_deg > STALE_TRAVEL_DEG) {
-            guard = GUARD_STALE;
-        } else if (speed_deg_s > OVERSPEED_TRIP_DEG_S && guard != GUARD_STALE) {
-            guard = GUARD_OVERSPEED;
-        } else if (guard == GUARD_OVERSPEED && prof.current == ARM_SAFE_ANGLE &&
-                   (now - last_fast_ms) >= OVERSPEED_CLEAR_MS) {
-            guard = GUARD_OK;
-        }
-
         bool raw_cycle = (GPIOExt_ReadPin(BTN_CYCLE_PORT, BTN_CYCLE_PIN) != 0U);
-        bool tapped    = Debounce_Update(&cycle_btn, raw_cycle, now);
-        /* A stale fault stays on until the operator taps again with the arm at 0 deg.
-           If the encoder is still frozen, that move trips it again. */
-        if (tapped && guard == GUARD_STALE && prof.current == ARM_SAFE_ANGLE) {
-            guard            = GUARD_OK;
-            blind_travel_deg = 0.0f;
-        }
-        if (tapped && guard == GUARD_OK) {
-            step = (uint8_t)((step + 1U) % NUM_WAYPOINTS);
-            Profiler_SetTarget(&prof, k_waypoints_deg[step]);
+        if (Debounce_Update(&cycle_btn, raw_cycle, now)) {
+            step       = (uint8_t)((step + 1U) % NUM_WAYPOINTS);
+            target_deg = k_waypoints_deg[step];
+            new_target = true;
         }
 
-        /* Safety trip: retract through the profiler so its state stays truthful */
+        /* 3. Safety */
         bool limit_trip = Flag_Take(FLAG_SAFETY_TRIP);
-        if (limit_trip || guard != GUARD_OK) {
-            step = 0U;
-            Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
+
+        if (s_encoder.total_ticks != last_ticks || fabsf(pid.output) < STUCK_EFFORT) {
+            last_ticks   = s_encoder.total_ticks;
+            last_free_ms = now;
+        }
+        bool stuck = (now - last_free_ms) >= STUCK_MS;
+
+        if (mode == MODE_RETRACT && prof.current == ARM_SAFE_ANGLE_DEG &&
+            fabsf(s_encoder.angle_deg - ARM_SAFE_ANGLE_DEG) < RETRACT_DONE_DEG) {
+            mode = MODE_RUN;
+        }
+        if (stuck || (mode == MODE_RETRACT && (now - retract_start) >= RETRACT_MAX_MS)) {
+            mode = MODE_MOTOR_OFF;
+        } else if ((mode == MODE_RUN && limit_trip) || (mode == MODE_MOTOR_OFF && new_target)) {
+            /* Start from where the arm is, so the motion is slow and not a jump */
+            mode          = MODE_RETRACT;
+            retract_start = now;
+            prof.current  = s_encoder.angle_deg;
         }
 
-        if (guard != GUARD_OK) {
-            (void)osThreadFlagsSet(s_safety_thread, FLAG_GUARD_ACTIVE);   /* led_1 on */
+        /* 4. Target. After a fault the arm stays at the safe angle until a new one. */
+        if (mode == MODE_RUN) {
+            Apply_Rate(&prof, rate_deg_s);
+        } else {
+            step       = 0U;
+            target_deg = ARM_SAFE_ANGLE_DEG;
+            Apply_Rate(&prof, ARM_RATE_DEG_S);
+            (void)osThreadFlagsSet(s_safety_thread, FLAG_FAULT_ACTIVE);   /* led_1 on */
         }
+        Profiler_SetTarget(&prof, target_deg);
+        float setpoint_deg = Profiler_Update(&prof, dt);
 
-        float cmd_deg = Profiler_Update(&prof, dt);
-        Servo_SetAngle(&s_arm, cmd_deg);   /* MotionTask is the sole servo owner */
+        /* 5. Control. If the PID rejects its input, the last output is kept. */
+        if (mode == MODE_MOTOR_OFF) {
+            PID_Reset(&pid);
+        } else {
+            (void)PID_Update(&gains, &pid, setpoint_deg, s_encoder.angle_deg, vel_filter.value, dt);
+        }
+        Motor_SetEffort(&s_motor, pid.output);   /* MotionTask is the sole motor owner */
+        Telemetry_Send(now, setpoint_deg, s_encoder.angle_deg, &pid);
 
         next_tick += MOTION_PERIOD_MS;
         (void)osDelayUntil(next_tick);
@@ -211,12 +270,12 @@ static void SafetyTask(void* arg) {
 
         (void)Debounce_Update(&limit_btn, raw_limit, now);
 
-        bool guard_active = Flag_Take(FLAG_GUARD_ACTIVE);
+        bool fault_active = Flag_Take(FLAG_FAULT_ACTIVE);
 
         if (limit_btn.stable) {
             (void)osThreadFlagsSet(s_motion_thread, FLAG_SAFETY_TRIP);
         }
-        if (limit_btn.stable || guard_active) {
+        if (limit_btn.stable || fault_active) {
             GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
         } else {
             GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
@@ -239,12 +298,20 @@ static const osThreadAttr_t s_safety_attr = {
     .priority   = (osPriority_t)(osPriorityAboveNormal),
 };
 
+static const osThreadAttr_t s_comm_attr = {
+    .name       = "CommTask",
+    .stack_size = 512U,
+    .priority   = osPriorityBelowNormal,
+};
+
 void App_Init(void) {
-    Servo_Init(&s_arm, &s_htim2, TIM_CHANNEL_1);
+    Motor_Init(&s_motor, &s_htim2, TIM_CHANNEL_1);
     (void)Encoder_Init(&s_encoder, &s_htim3);
     GPIOExt_ClearPin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
 
+    s_cmd_queue     = osMessageQueueNew(CMD_QUEUE_LEN, sizeof(CMD_t), NULL);
     s_motion_thread = osThreadNew(MotionTask, NULL, &s_motion_attr);
     s_safety_thread = osThreadNew(SafetyTask, NULL, &s_safety_attr);
+    (void)osThreadNew(CommTask, NULL, &s_comm_attr);
 }
